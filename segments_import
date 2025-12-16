@@ -63,7 +63,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import dataset
 
 
-__version__ = "2025-12-16T2040Z"
+__version__ = "2025-12-16T2152Z"
 
 
 SEGMENT_HEADER_RE = re.compile(r"^##\s+segment\s+([0-9a-fA-F]{8})\s*$")

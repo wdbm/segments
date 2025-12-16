@@ -81,7 +81,7 @@ from docopt import docopt
 from ttkthemes import ThemedStyle
 
 
-__version__ = "2025-12-16T2040Z"
+__version__ = "2025-12-16T2152Z"
 
 
 def utc_timestamp_compact() -> str:
@@ -209,7 +209,7 @@ class SegmentDB:
         except Exception:
             pass
 
-    def insert_segment(self, rec: SegmentRecord) -> None:
+    def insert_segment(self, record: SegmentRecord) -> None:
         self._table.insert(
             dict(
                 uuid4t8       = record.uuid4t8,
@@ -223,7 +223,7 @@ class SegmentDB:
             ensure=True,
         )
 
-    def update_segment(self, rec: SegmentRecord) -> None:
+    def update_segment(self, record: SegmentRecord) -> None:
         self._table.update(
             dict(
                 uuid4t8       = record.uuid4t8,
