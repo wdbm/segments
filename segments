@@ -1,0 +1,999 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+################################################################################
+#                                                                              #
+# segments                                                                     #
+#                                                                              #
+################################################################################
+#                                                                              #
+# LICENCE INFORMATION                                                          #
+#                                                                              #
+# This programme is a GUI for entering text segments into an SQLite database   #
+# and exporting to Markdown.                                                   #
+#                                                                              #
+# copyright (C) 2025 Will Breaden Madden, wbm@protonmail.ch                    #
+#                                                                              #
+# This software is released under the terms of the GNU General Public License  #
+# version 3 (GPLv3).                                                           #
+#                                                                              #
+# This programme is free software: one can redistribute it and/or modify it    #
+# under the terms of the GNU General Public License as published by the Free   #
+# Software Foundation, either version 3 of the Licence, or (at your option)    #
+# any later version.                                                           #
+#                                                                              #
+# This programme is distributed in the hope that it will be useful, but WITHOUT#
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or        #
+# FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for     #
+# more details.                                                                #
+#                                                                              #
+# For a copy of the GNU General Public Licence, see                            #
+# <http://www.gnu.org/licenses>.                                               #
+#                                                                              #
+################################################################################
+
+Usage:
+    segments [options]
+    segments (-h | --help)
+    segments --version
+
+Options:
+    --theme=<theme>             Apply a ttkthemes theme name, if
+                                specified (example: kroc).
+    --db=<path>                 SQLite database file path
+                                [default: segments.sqlite3]
+    --table=<name>              Table name in the database
+                                [default: segments]
+    --export=<path>             Markdown export filepath
+                                [default: segments_export.md]
+    --max-entry-tags=<n>        Maximum number of tag radio buttons
+                                displayed on the Entry tab (per tag
+                                kind)
+                                [default: 10]
+    --max-export-tags=<n>       Maximum number of tag checkboxes
+                                displayed on the Export tab (per tag
+                                kind)
+                                [default: 30]
+    --content-preview-len=<n>   Number of characters shown in the Browse
+                                tab preview column
+                                [default: 30]
+    -h --help                   Show this help.
+    --version                   Show version.
+"""
+
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+import sys
+import uuid
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+from tkinter import font as tkfont
+
+import dataset
+from docopt import docopt
+from ttkthemes import ThemedStyle
+
+
+__version__ = "2025-12-16T2040Z"
+
+
+def utc_timestamp_compact() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%MZ")
+
+
+def uuid4t8() -> str:
+    while True:
+        tag = uuid.uuid4().hex[:8]
+        if any(character.isalpha() for character in tag):
+            return tag
+
+
+def parse_tag_list(text: str) -> List[str]:
+    if text is None:
+        return []
+
+    raw = (
+        text.replace(";", ",")
+        .replace("\n", ",")
+        .replace("\r", ",")
+        .split(",")
+    )
+
+    cleaned: List[str] = []
+    for item in raw:
+        v = item.strip()
+        if not v:
+            continue
+        if v not in cleaned:
+            cleaned.append(v)
+    return cleaned
+
+
+def format_tag_list(tags: List[str]) -> str:
+    return ", ".join(tags)
+
+
+def content_preview(text: str, n: int) -> str:
+    if text is None:
+        return ""
+    compact = " ".join(text.split())
+    if len(compact) <= n:
+        return compact
+    return compact[:n].rstrip() + "..."
+
+
+def parse_positive_int(value: str, name: str) -> int:
+    try:
+        n = int(value)
+    except Exception as ex:
+        raise ValueError(f"{name} must be an integer, got: {value}") from ex
+
+    if n <= 0:
+        raise ValueError(f"{name} must be positive, got: {value}")
+
+    return n
+
+
+def resolve_path_at_cwd(path_text: str, cwd: Path) -> Path:
+    p = Path(path_text)
+    if p.is_absolute():
+        return p
+    return cwd / p
+
+
+@dataclass(frozen=True)
+class SegmentRecord:
+    uuid4t8:       str
+    timestamp_utc: str
+    references:    str
+    status:        str
+    projects:      str
+    categories:    str
+    content:       str
+
+
+class SegmentDB:
+    def __init__(self, db_path: Path, table_name: str) -> None:
+        self._db_path = db_path
+        self._table_name = table_name
+
+        url = f"sqlite:///{db_path.as_posix()}"
+        self._db = dataset.connect(url)
+
+        self._table = self._db.create_table(self._table_name)
+        self._ensure_schema()
+
+    @property
+    def table_name(self) -> str:
+        return self._table_name
+
+    def close(self) -> None:
+        try:
+            executable = getattr(self._db, "executable", None)
+            engine = getattr(executable, "engine", None) if executable is not None else None
+            if engine is not None:
+                engine.dispose()
+        except Exception:
+            pass
+
+    def _ensure_schema(self) -> None:
+        self._table.create_column("uuid4t8",       self._db.types.text, nullable=False)
+        self._table.create_column("timestamp_utc", self._db.types.text, nullable=False)
+        self._table.create_column("references",    self._db.types.text)
+        self._table.create_column("status",        self._db.types.text)
+        self._table.create_column("projects",      self._db.types.text)
+        self._table.create_column("categories",    self._db.types.text)
+        self._table.create_column("content",       self._db.types.text, nullable=False)
+
+        try:
+            self._table.create_index(
+                ["uuid4t8"],
+                name   = f"idx_{self._table_name}_uuid4t8_unique",
+                unique = True,
+            )
+        except Exception:
+            pass
+
+        try:
+            self._table.create_index(
+                ["timestamp_utc"],
+                name=f"idx_{self._table_name}_timestamp",
+            )
+        except Exception:
+            pass
+
+    def insert_segment(self, rec: SegmentRecord) -> None:
+        self._table.insert(
+            dict(
+                uuid4t8       = record.uuid4t8,
+                timestamp_utc = record.timestamp_utc,
+                references    = record.references,
+                status        = record.status,
+                projects      = record.projects,
+                categories    = record.categories,
+                content       = record.content,
+            ),
+            ensure=True,
+        )
+
+    def update_segment(self, rec: SegmentRecord) -> None:
+        self._table.update(
+            dict(
+                uuid4t8       = record.uuid4t8,
+                timestamp_utc = record.timestamp_utc,
+                references    = record.references,
+                status        = record.status,
+                projects      = record.projects,
+                categories    = record.categories,
+                content       = record.content,
+            ),
+            ["uuid4t8"],
+        )
+
+    def fetch_all(self) -> List[Dict]:
+        return list(self._table.find(order_by=["timestamp_utc", "id"]))
+
+    def fetch_by_uuid(self, uuid_val: str) -> Optional[Dict]:
+        return self._table.find_one(uuid4t8=uuid_val)
+
+    def count(self) -> int:
+        return len(self._table)
+
+    def tag_frequencies(self, column_name: str, limit: int) -> List[Tuple[str, int]]:
+        if column_name not in {"categories", "projects"}:
+            raise ValueError("Unsupported tag column name")
+
+        counts: Dict[str, int] = {}
+        for row in self._table:
+            tags = parse_tag_list(row.get(column_name) or "")
+            for t in tags:
+                counts[t] = counts.get(t, 0) + 1
+
+        items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        return items[:limit]
+
+
+class ScrollableFrame(ttk.Frame):
+    def __init__(self, parent: tk.Widget) -> None:
+        super().__init__(parent)
+
+        self._canvas = tk.Canvas(self, highlightthickness=0)
+        self._scrollbar = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self._canvas.yview)
+        self._inner = ttk.Frame(self._canvas)
+
+        self._inner_id = self._canvas.create_window((0, 0), window=self._inner, anchor="nw")
+
+        self._canvas.configure(yscrollcommand=self._scrollbar.set)
+
+        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._inner.bind("<Configure>", self._on_inner_configure)
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+
+        self._canvas.bind_all("<MouseWheel>", self._on_mousewheel, add=True)
+
+    @property
+    def inner(self) -> ttk.Frame:
+        return self._inner
+
+    def _on_inner_configure(self, _event: tk.Event) -> None:
+        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event: tk.Event) -> None:
+        self._canvas.itemconfigure(self._inner_id, width=event.width)
+
+    def _on_mousewheel(self, event: tk.Event) -> None:
+        if not self.winfo_ismapped():
+            return
+        try:
+            delta = int(-1 * (event.delta / 120))
+        except Exception:
+            delta = 0
+        if delta != 0:
+            self._canvas.yview_scroll(delta, "units")
+
+
+class SegmentEntryApp(tk.Tk):
+    def __init__(
+        self,
+        db:                        SegmentDB,
+        db_path:                   Path,
+        export_md_path:            Path,
+        max_tag_buttons_entry:     int,
+        max_tag_checkboxes_export: int,
+        content_preview_len:       int,
+        theme:                     Optional[str] = None,
+    ) -> None:
+        super().__init__()
+
+        self._style: Optional[ThemedStyle] = None
+        if theme:
+            try:
+                self._style = ThemedStyle(self)
+                self._style.set_theme(theme)
+            except Exception as ex:
+                print(f"Warning: could not apply theme '{theme}': {ex}", file=sys.stderr)
+
+        self._db = db
+        self._db_path = db_path
+        self._export_md_path = export_md_path
+
+        self._max_tag_buttons_entry = max_tag_buttons_entry
+        self._max_tag_checkboxes_export = max_tag_checkboxes_export
+        self._content_preview_len = content_preview_len
+
+        self._dirty = False
+        self._mode = "new"
+        self._current_uuid: Optional[str] = None
+
+        self.title("Segment entry")
+        self.minsize(1050, 650)
+
+        self._build_ui()
+        self._refresh_everything()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        self._notebook = ttk.Notebook(outer)
+        self._notebook.pack(fill=tk.BOTH, expand=True)
+
+        self._tab_entry = ttk.Frame(self._notebook)
+        self._tab_browse = ttk.Frame(self._notebook)
+        self._tab_export = ttk.Frame(self._notebook)
+
+        self._notebook.add(self._tab_entry, text="Entry")
+        self._notebook.add(self._tab_browse, text="Browse")
+        self._notebook.add(self._tab_export, text="Export")
+
+        self._build_tab_entry()
+        self._build_tab_browse()
+        self._build_tab_export()
+
+    def _build_tab_entry(self) -> None:
+        panes = ttk.Panedwindow(self._tab_entry, orient=tk.HORIZONTAL)
+        panes.pack(fill=tk.BOTH, expand=True)
+
+        left = ttk.Frame(panes, padding=(0, 0, 10, 0))
+        right = ttk.Frame(panes)
+
+        panes.add(left, weight=3)
+        panes.add(right, weight=2)
+
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(3, weight=1)
+
+        top_row = ttk.Frame(left)
+        top_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        top_row.columnconfigure(0, weight=1)
+
+        ttk.Label(top_row, text="Content:").grid(row=0, column=0, sticky="w")
+        self._mode_label = ttk.Label(top_row, text="Mode: new", foreground="")
+        self._mode_label.grid(row=0, column=1, sticky="e")
+
+        self._content_mono_var = tk.BooleanVar(value=False)
+        self._content_default_font = tkfont.nametofont("TkTextFont")
+        self._content_mono_font = tkfont.nametofont("TkFixedFont")
+
+        mono_toggle = ttk.Checkbutton(
+            left,
+            text="Monospaced content",
+            variable=self._content_mono_var,
+            command=self._set_content_font,
+        )
+        mono_toggle.grid(row=1, column=0, sticky="w", pady=(0, 6))
+
+        content_frame = ttk.Frame(left)
+        content_frame.grid(row=3, column=0, sticky="nsew")
+
+        content_frame.columnconfigure(0, weight=1)
+        content_frame.rowconfigure(0, weight=1)
+
+        self._content_text = tk.Text(content_frame, wrap=tk.WORD, undo=True)
+        self._content_text.grid(row=0, column=0, sticky="nsew")
+
+        content_scroll = ttk.Scrollbar(content_frame, orient=tk.VERTICAL, command=self._content_text.yview)
+        content_scroll.grid(row=0, column=1, sticky="ns")
+        self._content_text.configure(yscrollcommand=content_scroll.set)
+
+        self._content_text.bind("<<Modified>>", self._on_content_modified)
+
+        self._set_content_font()
+
+        right.columnconfigure(0, weight=1)
+
+        self._db_info_label = ttk.Label(right, text="Database: ...")
+        self._db_info_label.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+
+        self._categories_frame = ttk.LabelFrame(right, text="Categories", padding=10)
+        self._categories_frame.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+
+        self._projects_frame = ttk.LabelFrame(right, text="Projects", padding=10)
+        self._projects_frame.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+
+        self._metadata_frame = ttk.LabelFrame(right, text="Record metadata", padding=10)
+        self._metadata_frame.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+
+        self._actions_frame = ttk.LabelFrame(right, text="Actions", padding=10)
+        self._actions_frame.grid(row=4, column=0, sticky="ew")
+
+        self._category_radio_var = tk.StringVar(value="")
+        self._categories_buttons_container = ttk.Frame(self._categories_frame)
+        self._categories_buttons_container.pack(fill=tk.X, expand=False)
+
+        ttk.Label(self._categories_frame, text="Selected / manual:").pack(anchor="w", pady=(8, 2))
+        self._categories_entry_var = tk.StringVar(value="")
+        self._categories_entry_var.trace_add("write", lambda *_: self._mark_dirty())
+        self._categories_entry = ttk.Entry(self._categories_frame, textvariable=self._categories_entry_var)
+        self._categories_entry.pack(fill=tk.X)
+
+        self._project_radio_var = tk.StringVar(value="")
+        self._projects_buttons_container = ttk.Frame(self._projects_frame)
+        self._projects_buttons_container.pack(fill=tk.X, expand=False)
+
+        ttk.Label(self._projects_frame, text="Selected / manual:").pack(anchor="w", pady=(8, 2))
+        self._projects_entry_var = tk.StringVar(value="")
+        self._projects_entry_var.trace_add("write", lambda *_: self._mark_dirty())
+        self._projects_entry = ttk.Entry(self._projects_frame, textvariable=self._projects_entry_var)
+        self._projects_entry.pack(fill=tk.X)
+
+        self._metadata_frame.columnconfigure(1, weight=1)
+
+        self._references_var = tk.StringVar(value="")
+        self._status_var = tk.StringVar(value="")
+        self._uuid_var = tk.StringVar(value="")
+        self._timestamp_var = tk.StringVar(value="")
+
+        self._references_var.trace_add("write", lambda *_: self._mark_dirty())
+        self._status_var.trace_add("write", lambda *_: self._mark_dirty())
+        self._uuid_var.trace_add("write", lambda *_: self._mark_dirty())
+        self._timestamp_var.trace_add("write", lambda *_: self._mark_dirty())
+
+        ttk.Label(self._metadata_frame, text="References:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Entry(self._metadata_frame, textvariable=self._references_var).grid(row=0, column=1, sticky="ew", pady=3)
+
+        ttk.Label(self._metadata_frame, text="Status:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Entry(self._metadata_frame, textvariable=self._status_var).grid(row=1, column=1, sticky="ew", pady=3)
+
+        ttk.Label(self._metadata_frame, text="UUID4T8:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        uuid_row = ttk.Frame(self._metadata_frame)
+        uuid_row.grid(row=2, column=1, sticky="ew", pady=3)
+        uuid_row.columnconfigure(0, weight=1)
+
+        self._uuid_entry = ttk.Entry(uuid_row, textvariable=self._uuid_var)
+        self._uuid_entry.grid(row=0, column=0, sticky="ew")
+
+        self._uuid_fill_button = ttk.Button(uuid_row, text="Fill new UUID4T8", command=self._fill_new_uuid)
+        self._uuid_fill_button.grid(row=0, column=1, padx=(8, 0))
+
+        ttk.Label(self._metadata_frame, text="Timestamp:").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        ts_row = ttk.Frame(self._metadata_frame)
+        ts_row.grid(row=3, column=1, sticky="ew", pady=3)
+        ts_row.columnconfigure(0, weight=1)
+        ttk.Entry(ts_row, textvariable=self._timestamp_var).grid(row=0, column=0, sticky="ew")
+        ttk.Button(ts_row, text="Fill current timestamp", command=self._fill_current_timestamp).grid(row=0, column=1, padx=(8, 0))
+
+        ttk.Button(self._actions_frame, text="Save to database", command=self._save).pack(fill=tk.X, pady=(0, 8))
+        ttk.Button(self._actions_frame, text="New record", command=self._new_record).pack(fill=tk.X, pady=(0, 8))
+        ttk.Button(self._actions_frame, text="Export all to Markdown", command=self._export_all_markdown).pack(fill=tk.X)
+
+        self.bind_all("<Control-Return>", lambda _ev: self._save())
+
+    def _build_tab_browse(self) -> None:
+        self._tab_browse.columnconfigure(0, weight=1)
+        self._tab_browse.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(self._tab_browse)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        top.columnconfigure(0, weight=1)
+
+        self._browse_info_label = ttk.Label(top, text="Records: ...")
+        self._browse_info_label.grid(row=0, column=0, sticky="w")
+
+        ttk.Button(top, text="Refresh list", command=self._refresh_browse_list).grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(top, text="Open selected", command=self._open_selected_from_browse).grid(row=0, column=2, padx=(8, 0))
+
+        columns = (
+            "uuid4t8",
+            "timestamp_utc",
+            "projects",
+            "categories",
+            "status",
+            "references",
+            "content_preview",
+        )
+
+        tree_frame = ttk.Frame(self._tab_browse)
+        tree_frame.grid(row=1, column=0, sticky="nsew")
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+
+        self._browse_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse")
+        self._browse_tree.grid(row=0, column=0, sticky="nsew")
+
+        yscroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self._browse_tree.yview)
+        yscroll.grid(row=0, column=1, sticky="ns")
+        self._browse_tree.configure(yscrollcommand=yscroll.set)
+
+        xscroll = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self._browse_tree.xview)
+        xscroll.grid(row=1, column=0, sticky="ew")
+        self._browse_tree.configure(xscrollcommand=xscroll.set)
+
+        headings = {
+            "uuid4t8":         "UUID4T8",
+            "timestamp_utc":   "Timestamp",
+            "projects":        "Projects",
+            "categories":      "Categories",
+            "status":          "Status",
+            "references":      "References",
+            "content_preview": "Content preview",
+        }
+
+        widths = {
+            "uuid4t8":          90,
+            "timestamp_utc":   140,
+            "projects":        200,
+            "categories":      200,
+            "status":          120,
+            "references":      200,
+            "content_preview": 240,
+        }
+
+        for col in columns:
+            self._browse_tree.heading(col, text=headings[col])
+            self._browse_tree.column(col, width=widths[col], stretch=True, anchor="w")
+
+        self._browse_tree.bind("<Double-1>", lambda _ev: self._open_selected_from_browse())
+
+    def _build_tab_export(self) -> None:
+        self._tab_export.columnconfigure(0, weight=1)
+        self._tab_export.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(self._tab_export)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        top.columnconfigure(0, weight=1)
+
+        ttk.Label(
+            top,
+            text="Select projects and/or categories to include. If none are selected, everything is exported.",
+        ).grid(row=0, column=0, sticky="w")
+
+        ttk.Button(top, text="Refresh tags", command=self._refresh_export_tags).grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(top, text="Export selected tags to Markdown", command=self._export_filtered_markdown).grid(row=0, column=2, padx=(8, 0))
+
+        mid = ttk.Frame(self._tab_export)
+        mid.grid(row=1, column=0, sticky="nsew")
+        mid.columnconfigure(0, weight=1)
+        mid.columnconfigure(1, weight=1)
+        mid.rowconfigure(0, weight=1)
+
+        self._export_projects_frame = ttk.LabelFrame(mid, text="Projects", padding=8)
+        self._export_projects_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self._export_projects_frame.columnconfigure(0, weight=1)
+        self._export_projects_frame.rowconfigure(0, weight=1)
+
+        self._export_categories_frame = ttk.LabelFrame(mid, text="Categories", padding=8)
+        self._export_categories_frame.grid(row=0, column=1, sticky="nsew")
+        self._export_categories_frame.columnconfigure(0, weight=1)
+        self._export_categories_frame.rowconfigure(0, weight=1)
+
+        self._export_projects_scroll = ScrollableFrame(self._export_projects_frame)
+        self._export_projects_scroll.pack(fill=tk.BOTH, expand=True)
+
+        self._export_categories_scroll = ScrollableFrame(self._export_categories_frame)
+        self._export_categories_scroll.pack(fill=tk.BOTH, expand=True)
+
+        self._export_project_vars: Dict[str, tk.BooleanVar] = {}
+        self._export_category_vars: Dict[str, tk.BooleanVar] = {}
+
+    def _set_content_font(self) -> None:
+        if self._content_mono_var.get():
+            self._content_text.configure(font=self._content_mono_font)
+        else:
+            self._content_text.configure(font=self._content_default_font)
+
+    def _on_content_modified(self, _event: tk.Event) -> None:
+        if self._content_text.edit_modified():
+            self._mark_dirty()
+            self._content_text.edit_modified(False)
+
+    def _mark_dirty(self) -> None:
+        self._dirty = True
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self._dirty = dirty
+
+    def _confirm_discard_if_dirty(self) -> bool:
+        if not self._dirty:
+            return True
+        return messagebox.askyesno(
+            "Discard unsaved changes?",
+            "There are unsaved changes. Discard them and continue?",
+        )
+
+    def _clear_container(self, container: ttk.Frame) -> None:
+        for child in container.winfo_children():
+            child.destroy()
+
+    def _append_value_to_entry_var(self, var: tk.StringVar, value: str) -> None:
+        existing = parse_tag_list(var.get())
+        if value not in existing:
+            existing.append(value)
+        var.set(format_tag_list(existing))
+
+    def _on_category_selected(self, value: str) -> None:
+        if value.strip():
+            self._append_value_to_entry_var(self._categories_entry_var, value.strip())
+        self._category_radio_var.set("")
+
+    def _on_project_selected(self, value: str) -> None:
+        if value.strip():
+            self._append_value_to_entry_var(self._projects_entry_var, value.strip())
+        self._project_radio_var.set("")
+
+    def _fill_new_uuid(self) -> None:
+        self._uuid_var.set(uuid4t8())
+
+    def _fill_current_timestamp(self) -> None:
+        self._timestamp_var.set(utc_timestamp_compact())
+
+    def _set_mode_new(self) -> None:
+        self._mode = "new"
+        self._current_uuid = None
+        self._mode_label.configure(text="Mode: new")
+        self._uuid_entry.configure(state="normal")
+        self._uuid_fill_button.configure(state="normal")
+
+    def _set_mode_edit(self, uuid_val: str) -> None:
+        self._mode = "edit"
+        self._current_uuid = uuid_val
+        self._mode_label.configure(text=f"Mode: editing {uuid_val}")
+        self._uuid_entry.configure(state="disabled")
+        self._uuid_fill_button.configure(state="disabled")
+
+    def _new_record(self) -> None:
+        if not self._confirm_discard_if_dirty():
+            return
+
+        self._content_text.delete("1.0", "end")
+        self._uuid_var.set("")
+        self._references_var.set("")
+        self._timestamp_var.set("")
+        self._set_mode_new()
+        self._set_dirty(False)
+
+    def _save(self) -> None:
+        content = self._content_text.get("1.0", "end").strip()
+        if not content:
+            messagebox.showerror("Cannot save", "Content is empty.")
+            return
+
+        uuid_val = self._uuid_var.get().strip()
+        if self._mode == "new":
+            if not uuid_val:
+                uuid_val = uuid4t8()
+                self._uuid_var.set(uuid_val)
+        else:
+            uuid_val = self._current_uuid or uuid_val
+
+        if not uuid_val:
+            messagebox.showerror("Cannot save", "UUID4T8 is missing.")
+            return
+
+        timestamp_val = self._timestamp_var.get().strip()
+        if not timestamp_val:
+            timestamp_val = utc_timestamp_compact()
+            self._timestamp_var.set(timestamp_val)
+
+        references_val = self._references_var.get().strip()
+        status_val = self._status_var.get().strip()
+
+        projects_val = format_tag_list(parse_tag_list(self._projects_entry_var.get()))
+        categories_val = format_tag_list(parse_tag_list(self._categories_entry_var.get()))
+
+        rec = SegmentRecord(
+            uuid4t8       = uuid_val,
+            timestamp_utc = timestamp_val,
+            references    = references_val,
+            status        = status_val,
+            projects      = projects_val,
+            categories    = categories_val,
+            content       = content,
+        )
+
+        try:
+            if self._mode == "edit":
+                existing = self._db.fetch_by_uuid(uuid_val)
+                if existing is None:
+                    messagebox.showerror("Cannot save", f"Record not found for UUID4T8: {uuid_val}")
+                    return
+                self._db.update_segment(rec)
+            else:
+                self._db.insert_segment(rec)
+        except Exception as ex:
+            messagebox.showerror("Cannot save", f"Database error: {ex}")
+            return
+
+        if self._mode == "new":
+            self._content_text.delete("1.0", "end")
+            self._uuid_var.set("")
+            self._references_var.set("")
+            self._timestamp_var.set("")
+            self._set_mode_new()
+        else:
+            self._set_mode_edit(uuid_val)
+
+        self._set_dirty(False)
+        self._refresh_everything()
+        messagebox.showinfo("Saved", f"Saved segment {uuid_val}")
+
+    def _export_rows_to_markdown(self, rows: Iterable[Dict], out_path: Path) -> None:
+        lines: List[str] = []
+        for row in rows:
+            uuid_val       = (row.get("uuid4t8") or "").strip()
+            timestamp_val  = (row.get("timestamp_utc") or "").strip()
+            references_val = (row.get("references") or "").strip()
+            status_val     = (row.get("status") or "").strip()
+            projects_val   = format_tag_list(parse_tag_list(row.get("projects") or ""))
+            categories_val = format_tag_list(parse_tag_list(row.get("categories") or ""))
+            content_val    = (row.get("content") or "").rstrip()
+
+            lines.append(f"## segment {uuid_val}")
+            lines.append("")
+            lines.append(f"- timestamp: {timestamp_val}")
+            lines.append(f"- references: {references_val}")
+            lines.append(f"- projects: {projects_val}")
+            lines.append(f"- categories: {categories_val}")
+            lines.append(f"- status: {status_val}")
+            lines.append("")
+            lines.append("### content")
+            lines.append("")
+            lines.append(content_val)
+            lines.append("")
+
+        out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+    def _export_all_markdown(self) -> None:
+        out_path = self._export_md_path
+        try:
+            rows = self._db.fetch_all()
+            self._export_rows_to_markdown(rows, out_path)
+        except Exception as ex:
+            messagebox.showerror("Export failed", f"Could not write Markdown: {ex}")
+            return
+        messagebox.showinfo("Export complete", f"Wrote Markdown export to:\n{out_path}")
+
+    def _refresh_entry_tag_panels(self) -> None:
+        self._db_info_label.configure(
+            text=f"Database: {self._db_path.name} | table: {self._db.table_name} ({self._db.count()} records)"
+        )
+
+        self._clear_container(self._categories_buttons_container)
+        cats = self._db.tag_frequencies("categories", limit=self._max_tag_buttons_entry)
+        if not cats:
+            ttk.Label(self._categories_buttons_container, text="(No categories yet)").pack(anchor="w")
+        else:
+            for value, n in cats:
+                label = f"{value} ({n})"
+                ttk.Radiobutton(
+                    self._categories_buttons_container,
+                    text     = label,
+                    value    = value,
+                    variable = self._category_radio_var,
+                    command  = lambda v=value: self._on_category_selected(v),
+                ).pack(anchor="w")
+
+        self._clear_container(self._projects_buttons_container)
+        projs = self._db.tag_frequencies("projects", limit=self._max_tag_buttons_entry)
+        if not projs:
+            ttk.Label(self._projects_buttons_container, text="(No projects yet)").pack(anchor="w")
+        else:
+            for value, n in projs:
+                label = f"{value} ({n})"
+                ttk.Radiobutton(
+                    self._projects_buttons_container,
+                    text     = label,
+                    value    = value,
+                    variable = self._project_radio_var,
+                    command  = lambda v=value: self._on_project_selected(v),
+                ).pack(anchor="w")
+
+    def _refresh_browse_list(self) -> None:
+        rows = self._db.fetch_all()
+        self._browse_info_label.configure(text=f"Records: {len(rows)}")
+
+        for item in self._browse_tree.get_children():
+            self._browse_tree.delete(item)
+
+        for row in rows:
+            uuid_val = (row.get("uuid4t8") or "").strip()
+            values = (
+                uuid_val,
+                (row.get("timestamp_utc") or "").strip(),
+                (row.get("projects") or "").strip(),
+                (row.get("categories") or "").strip(),
+                (row.get("status") or "").strip(),
+                (row.get("references") or "").strip(),
+                content_preview(row.get("content") or "", n=self._content_preview_len),
+            )
+            if uuid_val:
+                self._browse_tree.insert("", "end", iid=uuid_val, values=values)
+            else:
+                self._browse_tree.insert("", "end", values=values)
+
+    def _open_selected_from_browse(self) -> None:
+        selected = self._browse_tree.selection()
+        if not selected:
+            return
+
+        uuid_val = selected[0]
+        if not uuid_val:
+            return
+
+        self._open_record(uuid_val)
+
+    def _open_record(self, uuid_val: str) -> None:
+        if not self._confirm_discard_if_dirty():
+            return
+
+        row = self._db.fetch_by_uuid(uuid_val)
+        if row is None:
+            messagebox.showerror("Open failed", f"Record not found: {uuid_val}")
+            return
+
+        self._content_text.delete("1.0", "end")
+        self._content_text.insert("1.0", (row.get("content") or ""))
+
+        self._references_var.set((row.get("references") or "").strip())
+        self._status_var.set((row.get("status") or "").strip())
+        self._uuid_var.set((row.get("uuid4t8") or "").strip())
+        self._timestamp_var.set((row.get("timestamp_utc") or "").strip())
+
+        self._projects_entry_var.set((row.get("projects") or "").strip())
+        self._categories_entry_var.set((row.get("categories") or "").strip())
+
+        self._set_mode_edit(uuid_val)
+        self._set_dirty(False)
+        self._notebook.select(self._tab_entry)
+
+    def _refresh_export_tags(self) -> None:
+        for child in self._export_projects_scroll.inner.winfo_children():
+            child.destroy()
+        for child in self._export_categories_scroll.inner.winfo_children():
+            child.destroy()
+
+        self._export_project_vars.clear()
+        self._export_category_vars.clear()
+
+        projs = self._db.tag_frequencies("projects", limit=self._max_tag_checkboxes_export)
+        cats = self._db.tag_frequencies("categories", limit=self._max_tag_checkboxes_export)
+
+        if not projs:
+            ttk.Label(self._export_projects_scroll.inner, text="(No projects yet)").pack(anchor="w")
+        else:
+            for value, n in projs:
+                var = tk.BooleanVar(value=False)
+                self._export_project_vars[value] = var
+                ttk.Checkbutton(
+                    self._export_projects_scroll.inner,
+                    text     = f"{value} ({n})",
+                    variable = var,
+                ).pack(anchor="w")
+
+        if not cats:
+            ttk.Label(self._export_categories_scroll.inner, text="(No categories yet)").pack(anchor="w")
+        else:
+            for value, n in cats:
+                var = tk.BooleanVar(value=False)
+                self._export_category_vars[value] = var
+                ttk.Checkbutton(
+                    self._export_categories_scroll.inner,
+                    text     = f"{value} ({n})",
+                    variable = var,
+                ).pack(anchor="w")
+
+    def _selected_export_tags(self) -> Tuple[Set[str], Set[str]]:
+        selected_projects = {k for k, v in self._export_project_vars.items() if v.get()}
+        selected_categories = {k for k, v in self._export_category_vars.items() if v.get()}
+        return selected_projects, selected_categories
+
+    def _row_matches_selected_tags(self, row: Dict, selected_projects: Set[str], selected_categories: Set[str]) -> bool:
+        if not selected_projects and not selected_categories:
+            return True
+
+        row_projects  = set(parse_tag_list(row.get("projects") or ""))
+        row_categories = set(parse_tag_list(row.get("categories") or ""))
+
+        if selected_projects and (row_projects & selected_projects):
+            return True
+        if selected_categories and (row_categories & selected_categories):
+            return True
+        return False
+
+    def _export_filtered_markdown(self) -> None:
+        out_path = self._export_md_path
+        selected_projects, selected_categories = self._selected_export_tags()
+
+        try:
+            rows = self._db.fetch_all()
+            filtered = [
+                row
+                for row in rows
+                if self._row_matches_selected_tags(row, selected_projects, selected_categories)
+            ]
+            self._export_rows_to_markdown(filtered, out_path)
+        except Exception as ex:
+            messagebox.showerror("Export failed", f"Could not write Markdown: {ex}")
+            return
+
+        messagebox.showinfo(
+            "Export complete",
+            f"Wrote {len(filtered)} segment(s) to:\n{out_path}",
+        )
+
+    def _refresh_everything(self) -> None:
+        self._refresh_entry_tag_panels()
+        self._refresh_browse_list()
+        self._refresh_export_tags()
+
+    def _on_close(self) -> None:
+        try:
+            self._db.close()
+        finally:
+            self.destroy()
+
+
+def main() -> int:
+    args = docopt(__doc__, version=f"segments {__version__}")
+
+    cwd = Path.cwd()
+
+    theme = args.get("--theme")
+    if theme is not None:
+        theme = theme.strip()
+        if theme == "":
+            theme = None
+
+    db_path = resolve_path_at_cwd(args["--db"], cwd=cwd)
+    table_name = (args["--table"] or "").strip()
+    if not table_name:
+        print("Error: --table must not be empty.", file=sys.stderr)
+        return 2
+
+    export_md_path = resolve_path_at_cwd(args["--export"], cwd=cwd)
+
+    try:
+        max_entry_tags = parse_positive_int(args["--max-entry-tags"], name="--max-entry-tags")
+        max_export_tags = parse_positive_int(args["--max-export-tags"], name="--max-export-tags")
+        preview_len = parse_positive_int(args["--content-preview-len"], name="--content-preview-len")
+    except ValueError as ex:
+        print(f"Error: {ex}", file=sys.stderr)
+        return 2
+
+    db = SegmentDB(db_path=db_path, table_name=table_name)
+    app = SegmentEntryApp(
+        db                        = db,
+        db_path                   = db_path,
+        export_md_path            = export_md_path,
+        max_tag_buttons_entry     = max_entry_tags,
+        max_tag_checkboxes_export = max_export_tags,
+        content_preview_len       = preview_len,
+        theme                     = theme,
+    )
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

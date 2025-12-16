@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+################################################################################
+#                                                                              #
+# segments_import                                                              #
+#                                                                              #
+################################################################################
+#                                                                              #
+# LICENCE INFORMATION                                                          #
+#                                                                              #
+# This programme imports segments from Markdown into an SQLite database.       #
+#                                                                              #
+# copyright (C) 2025 Will Breaden Madden, wbm@protonmail.ch                    #
+#                                                                              #
+# This software is released under the terms of the GNU General Public License  #
+# version 3 (GPLv3).                                                           #
+#                                                                              #
+# This programme is free software: one can redistribute it and/or modify it    #
+# under the terms of the GNU General Public License as published by the Free   #
+# Software Foundation, either version 3 of the Licence, or (at your option)    #
+# any later version.                                                           #
+#                                                                              #
+# This programme is distributed in the hope that it will be useful, but WITHOUT#
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or        #
+# FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for     #
+# more details.                                                                #
+#                                                                              #
+# For a copy of the GNU General Public Licence, see                            #
+# <http://www.gnu.org/licenses>.                                               #
+#                                                                              #
+################################################################################
+
+Usage:
+    segments_import <markdown_path> [--db=<db_path>] [--table=<table>] [--mode=<mode>] [--dry-run] [--verbose]
+    segments_import (-h | --help)
+    segments_import --version
+
+Options:
+    --db=<db_path>    SQLite database path
+                      [default: segments.sqlite3]
+    --table=<table>   Database table name
+                      [default: segments]
+    --mode=<mode>     Duplicate UUID policy: upsert, fail or skip
+                      [default: upsert]
+    --dry-run         Parse and report without writing to database.
+    --verbose         Print per-segment progress.
+    -h --help         Show this help.
+    --version         Show version.
+"""
+
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from docopt import docopt
+from pathlib import Path
+import re
+import sys
+from typing import Dict, Iterable, List, Optional, Tuple
+
+import dataset
+
+
+__version__ = "2025-12-16T2040Z"
+
+
+SEGMENT_HEADER_RE = re.compile(r"^##\s+segment\s+([0-9a-fA-F]{8})\s*$")
+CONTENT_HEADER_RE = re.compile(r"^###\s+content\s*$")
+METADATA_RE       = re.compile(r"^-+\s*([A-Za-z0-9_ -]+)\s*:\s*(.*)\s*$")
+
+KEYS = {
+    "timestamp",
+    "references",
+    "projects",
+    "categories",
+    "status",
+}
+
+
+@dataclass(frozen=True)
+class SegmentRecord:
+    uuid4t8:       str
+    timestamp_utc: str
+    references:    str
+    projects:      str
+    categories:    str
+    status:        str
+    content:       str
+
+
+class MarkdownImportError(Exception):
+    pass
+
+
+def _normalise_key(raw_key: str) -> str:
+    return raw_key.strip().lower().replace(" ", "_")
+
+
+def _strip_trailing_blank_lines(lines: List[str]) -> List[str]:
+    i = len(lines) - 1
+    while i >= 0 and lines[i].strip() == "":
+        i -= 1
+    return lines[: i + 1]
+
+
+def parse_markdown_segments(md_text: str) -> List[SegmentRecord]:
+    """
+    Parse Markdown segments using a state machine.
+
+    Rules:
+    - A segment begins with: '## segment <uuid4t8>'
+    - Metadata lines are parsed only before the '### content' line.
+    - Content is everything after '### content' until the next segment
+      header or the end of the file.
+    """
+    lines = md_text.splitlines()
+
+    records: List[SegmentRecord] = []
+
+    current_uuid: Optional[str] = None
+    current_meta: Dict[str, str] = {}
+    current_content_lines: List[str] = []
+    in_content = False
+
+    def finalise_segment() -> None:
+        nonlocal current_uuid, current_meta, current_content_lines, in_content
+
+        if current_uuid is None:
+            return
+
+        if not in_content:
+            raise MarkdownImportError(
+                f"Segment {current_uuid} has no '### content' section."
+            )
+
+        content_lines = _strip_trailing_blank_lines(current_content_lines)
+        content       = "\n".join(content_lines).rstrip("\n")
+
+        record = SegmentRecord(
+            uuid4t8       = current_uuid,
+            timestamp_utc = current_meta.get("timestamp", ""),
+            references    = current_meta.get("references", ""),
+            projects      = current_meta.get("projects", ""),
+            categories    = current_meta.get("categories", ""),
+            status        = current_meta.get("status", ""),
+            content       = content,
+        )
+        records.append(record)
+
+        current_uuid          = None
+        current_meta          = {}
+        current_content_lines = []
+        in_content            = False
+
+    for _idx, line in enumerate(lines, start=1):
+        m_header = SEGMENT_HEADER_RE.match(line)
+        if m_header and not in_content:
+            finalise_segment()
+            current_uuid          = m_header.group(1).lower()
+            current_meta          = {}
+            current_content_lines = []
+            in_content            = False
+            continue
+
+        if current_uuid is None:
+            # Ignore any preamble text before the first segment header.
+            continue
+
+        if not in_content:
+            if CONTENT_HEADER_RE.match(line):
+                in_content = True
+                continue
+
+            m_meta = METADATA_RE.match(line)
+            if m_meta:
+                key = _normalise_key(m_meta.group(1))
+                value = m_meta.group(2)
+                if key in KEYS:
+                    current_meta[key] = value.strip()
+                # Ignore unknown keys.
+                continue
+
+            # Ignore any non-metadata text before content.
+            continue
+
+        # In content, include any text verbatim, and detect new segment
+        # headers only when they are at column 0 and match the
+        # UUID pattern.
+        m_next = SEGMENT_HEADER_RE.match(line)
+        if m_next:
+            finalise_segment()
+            current_uuid          = m_next.group(1).lower()
+            current_meta          = {}
+            current_content_lines = []
+            in_content            = False
+            continue
+
+        current_content_lines.append(line)
+
+    finalise_segment()
+    return records
+
+
+def ensure_table(db: dataset.Database, table_name: str) -> dataset.Table:
+    table = db.create_table(table_name)
+
+    table.create_column("uuid4t8",       db.types.text, nullable=False)
+    table.create_column("timestamp_utc", db.types.text, nullable=False)
+    table.create_column("references",    db.types.text)
+    table.create_column("projects",      db.types.text)
+    table.create_column("categories",    db.types.text)
+    table.create_column("status",        db.types.text)
+    table.create_column("content",       db.types.text, nullable=False)
+
+    # Define a unique index on uuid4t8 to avoid accidental duplication.
+    try:
+        table.create_index(["uuid4t8"], unique=True, name=f"idx_{table_name}_uuid4t8_unique")
+    except Exception:
+        pass
+
+    try:
+        table.create_index(["timestamp_utc"], unique=False, name=f"idx_{table_name}_timestamp")
+    except Exception:
+        pass
+
+    return table
+
+
+def import_records(
+    table:   dataset.Table,
+    records: Iterable[SegmentRecord],
+    mode:    str,
+    dry_run: bool,
+    verbose: bool,
+) -> Tuple[int, int, int]:
+    """
+    Returns (inserted, updated, skipped).
+    """
+    inserted = 0
+    updated = 0
+    skipped = 0
+
+    mode = mode.strip().lower()
+    if mode not in {"upsert", "fail", "skip"}:
+        raise ValueError(f"Unsupported mode: {mode}")
+
+    for record in records:
+        row = dict(
+            uuid4t8       = record.uuid4t8,
+            timestamp_utc = record.timestamp_utc,
+            references    = record.references,
+            projects      = record.projects,
+            categories    = record.categories,
+            status        = record.status,
+            content       = record.content,
+        )
+
+        existing = table.find_one(uuid4t8=record.uuid4t8)
+
+        if existing is not None:
+            if mode == "fail":
+                raise MarkdownImportError(f"Duplicate uuid4t8 encountered: {record.uuid4t8}")
+            if mode == "skip":
+                skipped += 1
+                if verbose:
+                    print(f"skip: {record.uuid4t8}")
+                continue
+
+            # upsert
+            if not dry_run:
+                table.update(row, ["uuid4t8"])
+            updated += 1
+            if verbose:
+                print(f"update: {record.uuid4t8}")
+            continue
+
+        if not dry_run:
+            table.insert(row)
+        inserted += 1
+        if verbose:
+            print(f"insert: {record.uuid4t8}")
+
+    return inserted, updated, skipped
+
+
+def main() -> int:
+    args = docopt(__doc__, version=f"segments_import {__version__}")
+
+    md_path    = Path(args["<markdown_path>"]).expanduser()
+    db_path    = Path(args["--db"]).expanduser()
+    table_name = str(args["--table"]).strip()
+    mode       = str(args["--mode"]).strip().lower()
+    dry_run    = bool(args["--dry-run"])
+    verbose    = bool(args["--verbose"])
+
+    if table_name == "":
+        print("Database table name must not be empty.", file=sys.stderr)
+        return 2
+
+    if not md_path.exists():
+        print(f"Markdown file does not exist: {md_path}", file=sys.stderr)
+        return 2
+
+    try:
+        md_text = md_path.read_text(encoding="utf-8")
+    except Exception as ex:
+        print(f"Could not read Markdown {md_path}: {ex}", file=sys.stderr)
+        return 2
+
+    try:
+        records = parse_markdown_segments(md_text)
+    except MarkdownImportError as ex:
+        print(f"Parse error: {ex}", file=sys.stderr)
+        return 2
+
+    if verbose:
+        print(f"Parsed {len(records)} segment(s) from {md_path}")
+
+    url = f"sqlite:///{db_path.as_posix()}"
+    db  = dataset.connect(url)
+
+    try:
+        table = ensure_table(db, table_name)
+        inserted, updated, skipped = import_records(
+            table   = table,
+            records = records,
+            mode    = mode,
+            dry_run = dry_run,
+            verbose = verbose,
+        )
+    except Exception as ex:
+        print(f"Import failed: {ex}", file=sys.stderr)
+        return 1
+    finally:
+        # Dispose the underlying engine.
+        try:
+            executable = getattr(db, "executable", None)
+            engine = getattr(executable, "engine", None) if executable is not None else None
+            if engine is not None:
+                engine.dispose()
+        except Exception:
+            pass
+
+    action = "Dry-run complete" if dry_run else "Import complete"
+    print(
+        f"{action}: inserted={inserted} updated={updated} skipped={skipped} "
+        f"total_parsed={len(records)} db={db_path} table={table_name}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
