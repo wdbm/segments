@@ -12,6 +12,8 @@ There is a long, rich history of compiling catalogued databases of rearrangable 
 
 Segments is a toolset applicable to writing, for collecting text segments together with various tags in a local SQLite database, with a GUI for entry, editing and browsing, and a script for imports.
 
+![](segments_1.png)
+
 ## What is included
 
 - `segments` (GUI)
