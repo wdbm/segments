@@ -8,6 +8,10 @@ Slavoj Žižek is a prolific writer of paperback philosophy. He describes his ap
 >
 >So, up to a certain point I’m telling myself: no, I’m not yet writing, I’m just putting down ideas. Then, at a certain point, I tell myself: everything is already there, now I just have to edit it. So that’s the idea, to split it into two: I put down notes, I edit it. Writing disappears.
 
+Žižek also [mentioned](https://www.youtube.com/watch?v=AK_P2TGUlpg&t=5m13s) the approach of Hitchcock:
+
+>And this is how true artists like Hitchcock, even if they are sometimes commercial, do it. You know how he was doing his films? He didn't begin with story. He had certain ideas -- this movement of the camera, this shot -- and then he invented a story to be able to use there all these formal movements and so on and so on.
+
 There is a long, rich history of compiling catalogued databases of rearrangable elements.
 
 Segments is a toolset applicable to writing, for collecting text segments together with various tags in a local SQLite database, with a GUI for entry, editing and browsing, and a script for imports.
